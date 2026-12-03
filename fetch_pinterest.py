@@ -125,6 +125,34 @@ DEFAULT_TAGGED_QUERIES: Dict[str, List[Tuple[str, str]]] = {
         ("monsterhigh", "monster high skullette sticker -swag"),
         ("nyancat", "nyan cat pixel art 2000s sticker -swag"),
         ("alien", "y2k green alien ufo mushroom 8ball sticker -swag"),
+        ("bluey2k", "blue aesthetic y2k cyber star butterfly sticker white background -swag"),
+        ("greeny2k", "lime green toxic alien flame star y2k sticker white background -swag"),
+        ("purpley2k", "purple goth bat butterfly crystal star y2k sticker white background -swag"),
+        ("redy2k", "red devil heart cherry flame y2k sticker white background -swag"),
+        ("yellowy2k", "yellow smiley lightning bolt sun star y2k sticker white background -swag"),
+        ("chromey2k", "silver chrome metallic y2k heart star tribal sticker white background -swag"),
+    ],
+    "stickers_cute": [
+        ("pinkbow", "coquette pink satin ribbon bow sticker white background -swag"),
+        ("mymelody", "my melody pink kawaii cute sticker white background -swag"),
+        ("cinnamoroll", "cinnamoroll pastel cute kawaii sticker white background -swag"),
+        ("hkpink", "hello kitty pink ribbon coquette cute sticker white background -swag"),
+        ("strawberry", "cute pink strawberry cherry cake kawaii sticker white background -swag"),
+        ("pinkheart", "pastel pink sparkle heart wings coquette sticker white background -swag"),
+        ("butterfly", "pink pastel aesthetic butterfly sparkles sticker white background -swag"),
+        ("cutecat", "kawaii cute pink kitten kitty cat bow sticker white background -swag"),
+        ("cutebunny", "cute pastel pink bunny rabbit kawaii sticker white background -swag"),
+        ("teddybear", "cute pink teddy bear coquette ribbon sticker white background -swag"),
+        ("ballet", "coquette pink ballet pointe shoes pearls sticker white background -swag"),
+        ("flowers", "cute pink sakura rose daisy flower pastel sticker white background -swag"),
+        ("makeup", "cute pink lip gloss perfume mirror coquette sticker white background -swag"),
+        ("angelcute", "cute pink cherub angel cloud moon stars kawaii sticker white background -swag"),
+        ("sweets", "cute pastel macaron cupcake ice cream milk kawaii sticker white background -swag"),
+        ("loveletter", "pink love letter envelope heart stamp cute sticker white background -swag"),
+        ("chibi", "pastel pink kawaii anime chibi girl cute sticker white background -swag"),
+        ("sparkles", "cute pink stars glitter fairy dust pastel sticker white background -swag"),
+        ("pompom", "pompompurin pochacco pastel kawaii sticker white background -swag"),
+        ("lace", "coquette pink pearl heart locket cameo sticker white background -swag"),
     ],
 }
 
@@ -463,15 +491,17 @@ def main() -> None:
     parser.add_argument(
         "--categories",
         nargs="+",
-        choices=["memes", "stickers_skate", "stickers_y2k"],
-        default=["memes", "stickers_skate", "stickers_y2k"],
+        choices=["memes", "stickers_skate", "stickers_y2k", "stickers_cute"],
+        default=["memes", "stickers_skate", "stickers_y2k", "stickers_cute"],
     )
     parser.add_argument("--memes-count", type=int, default=36, help="Target new English memes to fetch")
     parser.add_argument("--skate-count", type=int, default=120, help="Target new skate stickers to fetch")
     parser.add_argument("--y2k-count", type=int, default=100, help="Target new Y2K/emo stickers to fetch")
+    parser.add_argument("--cute-count", type=int, default=100, help="Target new cute/pink/coquette stickers to fetch")
     parser.add_argument("--max-per-tag", type=int, default=5, help="Max assets saved per single brand/theme tag")
     parser.add_argument("--extra-skate-query", action="append", default=[], help="Additional skate Pinterest query")
     parser.add_argument("--extra-y2k-query", action="append", default=[], help="Additional Y2K/emo Pinterest query")
+    parser.add_argument("--extra-cute-query", action="append", default=[], help="Additional cute/pink Pinterest query")
     parser.add_argument("--extra-meme-query", action="append", default=[], help="Additional English meme query")
     parser.add_argument("--no-rembg", action="store_true", help="Skip rembg fallback on complex backgrounds")
     parser.add_argument("--warm-human-seg", action="store_true", help="Also pre-warm u2net_human_seg model")
@@ -489,6 +519,7 @@ def main() -> None:
         "memes": (_wrap_extra(args.extra_meme_query, "customm") + DEFAULT_TAGGED_QUERIES["memes"], args.memes_count, max(4, args.max_per_tag)),
         "stickers_skate": (_wrap_extra(args.extra_skate_query, "customs") + DEFAULT_TAGGED_QUERIES["stickers_skate"], args.skate_count, args.max_per_tag),
         "stickers_y2k": (_wrap_extra(args.extra_y2k_query, "customy") + DEFAULT_TAGGED_QUERIES["stickers_y2k"], args.y2k_count, args.max_per_tag),
+        "stickers_cute": (_wrap_extra(args.extra_cute_query, "customc") + DEFAULT_TAGGED_QUERIES["stickers_cute"], args.cute_count, args.max_per_tag),
     }
 
     for cat in args.categories:

@@ -62,6 +62,8 @@ class AssetItem:
     brand: str
     dhash: int
     path: Optional[Path] = None
+    lab: Tuple[float, float, float] = (128.0, 128.0, 128.0)
+    chroma: float = 0.0
 
     def get_img(self) -> Image.Image:
         if self.img is not None:
@@ -85,10 +87,101 @@ def compute_dhash(img: Image.Image) -> int:
     return val
 
 
+def compute_sticker_color_profile(img: Image.Image) -> Tuple[Tuple[float, float, float], float]:
+    """
+    Compute interior dominant CIE Lab color `(L, a, b)` and `chroma_frac` (0..1)
+    after eroding away the outer white die-cut sticker border.
+    """
+    small = img.convert("RGBA")
+    if max(small.size) > 96:
+        s = 96.0 / float(max(small.size))
+        small = small.resize((max(16, int(round(small.width * s))), max(16, int(round(small.height * s)))), Image.Resampling.BILINEAR)
+    arr = np.array(small, dtype=np.uint8)
+    rgb = arr[:, :, :3]
+    alpha = (arr[:, :, 3] > 120).astype(np.uint8)
+
+    # Erode away ~7% outer white die-cut contour
+    erode_px = max(2, int(round(min(arr.shape[:2]) * 0.07)))
+    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (erode_px * 2 + 1, erode_px * 2 + 1))
+    interior = cv2.erode(alpha, k) > 0
+    if int(interior.sum()) < 25:
+        interior = alpha > 0
+    if not np.any(interior):
+        return (128.0, 128.0, 128.0), 0.0
+
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+
+    int_rgb = rgb[interior]
+    int_hsv = hsv[interior]
+    int_lab = lab[interior]
+
+    # Chromatic pixels: noticeable saturation, not near-white border, not pure black outline
+    is_chrom = (int_hsv[:, 1] >= 42) & (int_hsv[:, 2] >= 40) & (int_rgb.min(axis=1) < 230)
+    chroma_frac = float(is_chrom.mean())
+
+    if chroma_frac >= 0.14 and int(is_chrom.sum()) >= 12:
+        med = np.median(int_lab[is_chrom], axis=0)
+        return (float(med[0]), float(med[1]), float(med[2])), round(chroma_frac, 3)
+
+    med = np.median(int_lab, axis=0)
+    return (float(med[0]), float(med[1]), float(med[2])), round(chroma_frac, 3)
+
+
+def extract_photo_palette(
+    img_rgb: Image.Image,
+    forbidden: Optional[np.ndarray] = None,
+    k_colors: int = 3,
+) -> Tuple[List[Tuple[float, float, float]], bool]:
+    """
+    Extract the top `k_colors` dominant CIE Lab palette centers of the photo
+    (favoring colorful clothing & scene tones) plus whether the photo is chromatic.
+    """
+    small = img_rgb.convert("RGB").resize((96, 96), Image.Resampling.BILINEAR)
+    rgb = np.array(small, dtype=np.uint8)
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+
+    # Filter out blown-out pure white & near-black pixels when looking for color vibe
+    sat_mask = (hsv[:, :, 1] >= 36) & (hsv[:, :, 2] >= 35) & (rgb.min(axis=2) < 238)
+
+    # Slightly upweight foreground subject/clothing colors if mask provided
+    if forbidden is not None:
+        fg_small = cv2.resize(forbidden.astype(np.uint8), (96, 96), interpolation=cv2.INTER_NEAREST) > 0
+        sat_fg = lab[sat_mask & fg_small]
+        sat_all = lab[sat_mask]
+        samples = np.concatenate([sat_all, sat_fg], axis=0) if sat_fg.shape[0] > 30 else sat_all
+    else:
+        samples = lab[sat_mask]
+
+    is_chromatic = float(sat_mask.mean()) >= 0.10 and samples.shape[0] >= 40
+    if not is_chromatic:
+        samples = lab.reshape(-1, 3)
+
+    k = min(k_colors, max(1, samples.shape[0] // 20))
+    if k == 1 or samples.shape[0] < 10:
+        med = np.median(samples, axis=0)
+        return [(float(med[0]), float(med[1]), float(med[2]))], is_chromatic
+
+    criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 16, 1.0)
+    _, labels, centers = cv2.kmeans(
+        samples.astype(np.float32),
+        k,
+        None,
+        criteria,
+        3,
+        cv2.KMEANS_PP_CENTERS,
+    )
+    counts = np.bincount(labels.ravel(), minlength=k)
+    order = np.argsort(-counts)
+    palette = [(float(centers[i][0]), float(centers[i][1]), float(centers[i][2])) for i in order]
+    return palette, is_chromatic
+
+
 def load_png_pool(
     folder: Path,
     lazy: bool = False,
-    dhash_map: Optional[Dict[str, int]] = None,
+    dhash_map: Optional[Dict[str, object]] = None,
 ) -> List[AssetItem]:
     if not folder.exists():
         return []
@@ -100,7 +193,16 @@ def load_png_pool(
         stem = p.stem
         brand = stem.split("__", 1)[0].lower() if "__" in stem else f"legacy_{stem[:8]}"
         if lazy and dhash_map is not None and p.name in dhash_map:
-            items.append(AssetItem(img=None, name=p.name, brand=brand, dhash=int(dhash_map[p.name]), path=p))
+            entry = dhash_map[p.name]
+            if isinstance(entry, dict):
+                dh = int(entry["d"])
+                lab_v = tuple(float(x) for x in entry.get("lab", (128.0, 128.0, 128.0)))
+                ch = float(entry.get("c", 0.0))
+            else:
+                dh = int(entry)
+                lab_v = (128.0, 128.0, 128.0)
+                ch = 0.0
+            items.append(AssetItem(img=None, name=p.name, brand=brand, dhash=dh, path=p, lab=lab_v, chroma=ch))
             continue
         try:
             im = Image.open(p).convert("RGBA")
@@ -108,11 +210,12 @@ def load_png_pool(
             im = crop_tight_alpha(im)
             if im.width >= 32 and im.height >= 32:
                 dh = compute_dhash(im)
+                lab_v, ch = compute_sticker_color_profile(im)
                 if lazy:
                     im.close()
-                    items.append(AssetItem(img=None, name=p.name, brand=brand, dhash=dh, path=p))
+                    items.append(AssetItem(img=None, name=p.name, brand=brand, dhash=dh, path=p, lab=lab_v, chroma=ch))
                 else:
-                    items.append(AssetItem(img=im, name=p.name, brand=brand, dhash=dh, path=p))
+                    items.append(AssetItem(img=im, name=p.name, brand=brand, dhash=dh, path=p, lab=lab_v, chroma=ch))
         except Exception:
             continue
     return items
@@ -558,6 +661,29 @@ def build_sticker_zone(layout: str, w: int, h: int, forbidden: np.ndarray) -> np
     return np.where(env & (forbidden == 0), 1, 0).astype(np.uint8)
 
 
+def _sticker_palette_distance(
+    item: AssetItem,
+    palette: Sequence[Tuple[float, float, float]],
+    photo_is_chromatic: bool,
+) -> float:
+    """Perceptual Lab distance from sticker dominant color to closest photo palette tone."""
+    sL, sa, sb = item.lab
+    best = 999.0
+    for idx, (pL, pa, pb) in enumerate(palette):
+        # Emphasize hue/chroma (a, b) slightly over lightness (L) for cohesive aesthetic matching
+        dL = (sL - pL) * 0.55
+        da = (sa - pa) * 1.15
+        db = (sb - pb) * 1.15
+        dist = float((dL * dL + da * da + db * db) ** 0.5) + idx * 3.5
+        if dist < best:
+            best = dist
+    if photo_is_chromatic and item.chroma < 0.14:
+        best += 26.0
+    elif (not photo_is_chromatic) and item.chroma > 0.35:
+        best += 28.0
+    return best
+
+
 def pick_diverse_sticker(
     skate_pool: Sequence[AssetItem],
     y2k_pool: Sequence[AssetItem],
@@ -570,6 +696,7 @@ def pick_diverse_sticker(
     brand_counts: Dict[str, int],
     placed_records: Sequence[Tuple[int, int, str, int]],
     max_per_brand: int = 2,
+    target_palette: Optional[Tuple[List[Tuple[float, float, float]], bool]] = None,
 ) -> Optional[AssetItem]:
     """
     Pick a sticker that guarantees:
@@ -578,6 +705,8 @@ def pick_diverse_sticker(
       3. Strongly prioritizes brands/themes with 0 placements so every brand appears
          before any brand repeats, caps every brand at `max_per_brand`, and forbids
          two stickers of the same brand within `min_brand_dist` pixels!
+      4. When `target_palette` is supplied (`color_match`), strongly favors stickers
+         whose dominant Lab color harmonizes with the photo's palette!
     """
     use_skate = rng.random() < skate_ratio
     ordered_pools = (skate_pool, y2k_pool) if use_skate else (y2k_pool, skate_pool)
@@ -593,10 +722,8 @@ def pick_diverse_sticker(
             b_cnt = brand_counts.get(item.brand, 0)
             if b_cnt >= max_per_brand:
                 continue
-            # Perceptual near-duplicate guard across all placed stickers
             if any((item.dhash ^ prev_h).bit_count() <= 10 for _, _, _, prev_h in placed_records):
                 continue
-            # Spatial anti-clustering: never place same brand nearby!
             if b_cnt > 0:
                 too_close = False
                 for px, py, pbrand, _ in placed_records:
@@ -612,9 +739,16 @@ def pick_diverse_sticker(
         if not eligible:
             continue
 
-        # Tier 1: brands not yet used at all (maximum brand diversity!)
         unseen_brand = [it for it in eligible if brand_counts.get(it.brand, 0) == 0]
         bucket = unseen_brand if unseen_brand else eligible
+
+        if target_palette is not None:
+            pal_colors, is_chrom = target_palette
+            scored = sorted(bucket, key=lambda it: _sticker_palette_distance(it, pal_colors, is_chrom))
+            top_k = scored[: max(4, min(10, len(scored)))]
+            weights = [1.0 / (1.0 + i * 0.45) for i in range(len(top_k))]
+            return rng.choices(top_k, weights=weights, k=1)[0]
+
         return rng.choice(bucket)
 
     return None
@@ -631,6 +765,8 @@ def pack_stickers_unclipped(
     max_stickers: int,
     hero_count: int,
     rng: random.Random,
+    target_palette: Optional[Tuple[List[Tuple[float, float, float]], bool]] = None,
+    max_per_brand: int = 2,
 ) -> Tuple[int, int]:
     """
     Pack Hero cutouts -> Medium stickers -> Micro fillers using `distanceTransform`
@@ -694,7 +830,8 @@ def pack_stickers_unclipped(
             used_names=used_names,
             brand_counts=brand_counts,
             placed_records=placed_records,
-            max_per_brand=2,
+            max_per_brand=max_per_brand,
+            target_palette=target_palette,
         )
         if st is None:
             break
@@ -759,6 +896,9 @@ def process_photo(
     output_path: Path,
     cache_dir: Path = DEFAULT_CACHE_DIR,
     layout: str = "auto",
+    style: str = "classic",
+    no_memes: bool = False,
+    color_match: bool = False,
     skate_ratio: float = 0.50,
     density: str = "high",
     grade: str = "digicam",
@@ -776,11 +916,7 @@ def process_photo(
     memes = load_png_pool(cache_dir / "memes")
     skate_stickers = load_png_pool(cache_dir / "stickers_skate")
     y2k_stickers = load_png_pool(cache_dir / "stickers_y2k")
-
-    if not skate_stickers and not y2k_stickers:
-        raise RuntimeError(
-            f"No stickers found in {cache_dir}. Run `fetch_pinterest.py` first to populate the Pinterest cache."
-        )
+    cute_stickers = load_png_pool(cache_dir / "stickers_cute")
 
     graded_rgb = apply_base_grade(src, grade=grade, rng=rng)
     forbidden = build_forbidden_mask(src, protect_boxes=protect_boxes)
@@ -789,31 +925,60 @@ def process_photo(
     canvas = graded_rgb.convert("RGBA")
     occupied = np.zeros((h, w), dtype=np.uint8)
 
-    # 1. Place 100% unclipped upright rectangular memes
-    memes_placed = place_memes_unclipped(
-        canvas=canvas,
-        forbidden=forbidden,
-        occupied=occupied,
-        memes=memes,
-        layout=chosen_layout,
-        rng=rng,
-    )
+    use_memes = (style == "classic") and (not no_memes)
+    memes_placed = 0
+    if use_memes:
+        memes_placed = place_memes_unclipped(
+            canvas=canvas,
+            forbidden=forbidden,
+            occupied=occupied,
+            memes=memes,
+            layout=chosen_layout,
+            rng=rng,
+        )
 
-    # 2. Pack 100% unclipped Hero + Medium + Micro stickers into remaining open zones
     zone_mask = build_sticker_zone(chosen_layout, w, h, forbidden)
     total_budget, hero_budget = DENSITY_PRESETS.get(density, DENSITY_PRESETS["high"])
+    if not use_memes:
+        total_budget = int(round(total_budget * 1.15))
+
+    target_palette = extract_photo_palette(src, forbidden=forbidden) if color_match else None
+
+    if style == "cute":
+        pool_a = cute_stickers
+        pool_b: Sequence[AssetItem] = []
+        ratio_use = 1.0
+        brand_cap = 3
+    elif color_match:
+        # In color-match mode, search across the full color spectrum (skate + y2k + cute)
+        pool_a = skate_stickers
+        pool_b = list(y2k_stickers) + list(cute_stickers)
+        ratio_use = skate_ratio
+        brand_cap = 3
+    else:
+        pool_a = skate_stickers
+        pool_b = y2k_stickers
+        ratio_use = skate_ratio
+        brand_cap = 2
+
+    if not pool_a and not pool_b:
+        raise RuntimeError(
+            f"No stickers found in {cache_dir} for style={style}. Run `fetch_pinterest.py` first."
+        )
 
     stickers_placed, unique_brands = pack_stickers_unclipped(
         canvas=canvas,
         zone_mask=zone_mask,
         forbidden=forbidden,
         occupied=occupied,
-        skate_pool=skate_stickers,
-        y2k_pool=y2k_stickers,
-        skate_ratio=skate_ratio,
+        skate_pool=pool_a,
+        y2k_pool=pool_b,
+        skate_ratio=ratio_use,
         max_stickers=total_budget,
         hero_count=hero_budget,
         rng=rng,
+        target_palette=target_palette,
+        max_per_brand=brand_cap,
     )
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -827,19 +992,18 @@ def process_photo(
         "output": str(output_path),
         "size": f"{w}x{h}",
         "layout": chosen_layout,
+        "style": style,
+        "color_match": color_match,
         "memes_placed": memes_placed,
         "total_stickers_placed": stickers_placed,
         "unique_brands_themes_used": unique_brands,
         "protected_area_pct": f"{float(forbidden.mean()) * 100.0:.1f}%",
-        "memes_pool": len(memes),
-        "skate_pool": len(skate_stickers),
-        "y2k_pool": len(y2k_stickers),
     }
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Edit a photo in Y2K/Emo/Post-ironic Pinterest + Skate Culture stickerbomb style (zero clipping)."
+        description="Edit a photo in Y2K/Emo/Skate, Stickers-Only, Color-Matched, or Cute Pink style."
     )
     parser.add_argument("input", type=Path, help="Input photo path")
     parser.add_argument("-o", "--output", type=Path, required=True, help="Output edited photo path")
@@ -850,6 +1014,14 @@ def main() -> None:
         default="auto",
         help="Collage composition mode (default: auto based on subject geometry)",
     )
+    parser.add_argument(
+        "--style",
+        choices=["classic", "stickers", "cute"],
+        default="classic",
+        help="classic (memes + skate/emo), stickers (no memes), cute (feminine pink/pastel, no memes)",
+    )
+    parser.add_argument("--no-memes", action="store_true", help="Skip rectangular memes (stickers only)")
+    parser.add_argument("--color-match", action="store_true", help="Match sticker colors to photo palette")
     parser.add_argument(
         "--skate-ratio",
         type=float,
@@ -882,6 +1054,9 @@ def main() -> None:
         output_path=args.output,
         cache_dir=args.cache_dir,
         layout=args.layout,
+        style=args.style,
+        no_memes=args.no_memes,
+        color_match=args.color_match,
         skate_ratio=max(0.0, min(1.0, args.skate_ratio)),
         density=args.density,
         grade=args.grade,

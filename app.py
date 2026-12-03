@@ -3,12 +3,11 @@
 Cloud entrypoint for Render.com Free Tier (512 MB RAM, Docker + Telegram Webhook)
 and any VPS/local machine (automatic Long Polling fallback when WEBHOOK_URL is unset).
 
-Low-RAM optimizations:
-  - Uses lightweight 4.6 MB `u2netp.onnx` (`LOW_RAM=1`) + residual prop salience
-  - Loads pre-computed `_dhash_cache.json` (<10ms startup, <1 MB RAM for 276 assets)
-  - Opens sticker PNGs lazily from disk only for placed items + calls `gc.collect()`
-  - Processes Telegram updates sequentially on 1 worker thread (`max_workers=1`) while
-    returning HTTP 200 OK to Telegram Webhooks immediately (<5ms) to prevent retries/OOM.
+Supported styles right in Telegram (inline buttons + photo caption shortcuts):
+  - `classic`  : English memes + Skate Culture (35 brands) + Emo/Y2K (30 themes)
+  - `stickers` : Dense stickers ONLY — NO memes!
+  - `cute`     : Feminine pink / pastel / coquette / kawaii stickers ONLY — NO memes!
+  - `color_match` toggle (`🎨 В цвет фото`): matches stickers to the photo's CIE Lab palette!
 """
 
 from __future__ import annotations
@@ -56,6 +55,7 @@ BOT_STATUS: Dict[str, object] = {
     "memes": 0,
     "skate_stickers": 0,
     "y2k_stickers": 0,
+    "cute_stickers": 0,
     "photos_processed": 0,
 }
 
@@ -66,7 +66,10 @@ class PhotoSession:
     src_jpeg_bytes: bytes
     size: Tuple[int, int]
     forbidden_packed: bytes
+    palette: Tuple[List[Tuple[float, float, float]], bool]
     layout: str
+    style: str
+    color_match: bool
     skate_ratio: float
     density: str
     grade: str
@@ -84,49 +87,59 @@ class CollageEngine:
         self.memes: List[mc.AssetItem] = []
         self.skate_stickers: List[mc.AssetItem] = []
         self.y2k_stickers: List[mc.AssetItem] = []
+        self.cute_stickers: List[mc.AssetItem] = []
         self.sessions: "OrderedDict[str, PhotoSession]" = OrderedDict()
 
     def warmup(self) -> None:
         t0 = time.time()
-        m, s, y = self.reload_pools()
+        m, s, y, c = self.reload_pools()
         if not self.low_ram:
             get_rembg_session("u2net_human_seg")
         get_rembg_session("u2netp")
         print(
             f"[bot] Warmed in {time.time() - t0:.2f}s (LOW_RAM={int(self.low_ram)}): "
-            f"{m} memes | {s} skate | {y} emo/Y2K"
+            f"{m} memes | {s} skate | {y} emo/Y2K | {c} cute"
         )
 
-    def reload_pools(self) -> Tuple[int, int, int]:
-        dhash_index: Dict[str, Dict[str, int]] = {}
-        idx_path = self.cache_dir / "_dhash_cache.json"
-        if idx_path.exists():
-            try:
-                dhash_index = json.loads(idx_path.read_text(encoding="utf-8"))
-            except Exception:
-                dhash_index = {}
+    def reload_pools(self) -> Tuple[int, int, int, int]:
+        meta_index: Dict[str, Dict[str, object]] = {}
+        for fname in ("_asset_meta.json", "_dhash_cache.json"):
+            idx_path = self.cache_dir / fname
+            if idx_path.exists():
+                try:
+                    meta_index = json.loads(idx_path.read_text(encoding="utf-8"))
+                    break
+                except Exception:
+                    meta_index = {}
 
-        memes = mc.load_png_pool(self.cache_dir / "memes", lazy=self.low_ram, dhash_map=dhash_index.get("memes"))
+        memes = mc.load_png_pool(self.cache_dir / "memes", lazy=self.low_ram, dhash_map=meta_index.get("memes"))
         skate = mc.load_png_pool(
-            self.cache_dir / "stickers_skate", lazy=self.low_ram, dhash_map=dhash_index.get("stickers_skate")
+            self.cache_dir / "stickers_skate", lazy=self.low_ram, dhash_map=meta_index.get("stickers_skate")
         )
         y2k = mc.load_png_pool(
-            self.cache_dir / "stickers_y2k", lazy=self.low_ram, dhash_map=dhash_index.get("stickers_y2k")
+            self.cache_dir / "stickers_y2k", lazy=self.low_ram, dhash_map=meta_index.get("stickers_y2k")
+        )
+        cute = mc.load_png_pool(
+            self.cache_dir / "stickers_cute", lazy=self.low_ram, dhash_map=meta_index.get("stickers_cute")
         )
         with self._lock:
             self.memes = memes
             self.skate_stickers = skate
             self.y2k_stickers = y2k
+            self.cute_stickers = cute
         BOT_STATUS["memes"] = len(memes)
         BOT_STATUS["skate_stickers"] = len(skate)
         BOT_STATUS["y2k_stickers"] = len(y2k)
-        return len(memes), len(skate), len(y2k)
+        BOT_STATUS["cute_stickers"] = len(cute)
+        return len(memes), len(skate), len(y2k), len(cute)
 
     def register_photo(
         self,
         photo_id: str,
         raw_bytes: bytes,
         layout: str = "auto",
+        style: str = "classic",
+        color_match: bool = False,
         skate_ratio: float = 0.56,
         density: str = "insane",
         grade: str = "digicam",
@@ -140,9 +153,9 @@ class CollageEngine:
 
         w, h = src.size
         forbidden = mc.build_forbidden_mask(src, protect_boxes=protect_boxes)
+        palette = mc.extract_photo_palette(src, forbidden=forbidden)
         chosen_layout = mc.choose_layout(forbidden) if layout == "auto" else layout
 
-        # Store compact JPEG + bit-packed mask (~250 KB per photo instead of ~10 MB)
         src_buf = BytesIO()
         src.save(src_buf, "JPEG", quality=95, subsampling=0)
         packed_mask = np.packbits(forbidden.ravel()).tobytes()
@@ -154,7 +167,10 @@ class CollageEngine:
             src_jpeg_bytes=src_buf.getvalue(),
             size=(w, h),
             forbidden_packed=packed_mask,
+            palette=palette,
             layout=chosen_layout,
+            style=style,
+            color_match=color_match,
             skate_ratio=skate_ratio,
             density=density,
             grade=grade,
@@ -179,9 +195,7 @@ class CollageEngine:
             memes = list(self.memes)
             skate = list(self.skate_stickers)
             y2k = list(self.y2k_stickers)
-
-        if not skate and not y2k:
-            raise RuntimeError("Sticker cache is empty!")
+            cute = list(self.cute_stickers)
 
         w, h = sess.size
         src_rgb = Image.open(BytesIO(sess.src_jpeg_bytes)).convert("RGB")
@@ -194,29 +208,57 @@ class CollageEngine:
         graded_rgb.close()
         occupied = np.zeros((h, w), dtype=np.uint8)
 
-        memes_placed = mc.place_memes_unclipped(
-            canvas=canvas,
-            forbidden=forbidden,
-            occupied=occupied,
-            memes=memes,
-            layout=sess.layout,
-            rng=rng,
-        )
+        use_memes = sess.style == "classic"
+        memes_placed = 0
+        if use_memes:
+            memes_placed = mc.place_memes_unclipped(
+                canvas=canvas,
+                forbidden=forbidden,
+                occupied=occupied,
+                memes=memes,
+                layout=sess.layout,
+                rng=rng,
+            )
 
         zone_mask = mc.build_sticker_zone(sess.layout, w, h, forbidden)
         total_budget, hero_budget = mc.DENSITY_PRESETS.get(sess.density, mc.DENSITY_PRESETS["insane"])
+        if not use_memes:
+            total_budget = int(round(total_budget * 1.15))
+
+        target_palette = sess.palette if sess.color_match else None
+
+        if sess.style == "cute":
+            pool_a = cute
+            pool_b: List[mc.AssetItem] = []
+            ratio_use = 1.0
+            brand_cap = 3
+        elif sess.color_match:
+            pool_a = skate
+            pool_b = y2k + cute
+            ratio_use = sess.skate_ratio
+            brand_cap = 3
+        else:
+            pool_a = skate
+            pool_b = y2k
+            ratio_use = sess.skate_ratio
+            brand_cap = 2
+
+        if not pool_a and not pool_b:
+            raise RuntimeError("Sticker cache is empty!")
 
         stickers_placed, unique_brands = mc.pack_stickers_unclipped(
             canvas=canvas,
             zone_mask=zone_mask,
             forbidden=forbidden,
             occupied=occupied,
-            skate_pool=skate,
-            y2k_pool=y2k,
-            skate_ratio=sess.skate_ratio,
+            skate_pool=pool_a,
+            y2k_pool=pool_b,
+            skate_ratio=ratio_use,
             max_stickers=total_budget,
             hero_count=hero_budget,
             rng=rng,
+            target_palette=target_palette,
+            max_per_brand=brand_cap,
         )
 
         jpg_buf = BytesIO()
@@ -237,6 +279,8 @@ class CollageEngine:
 
         stats = {
             "layout": sess.layout,
+            "style": sess.style,
+            "color_match": sess.color_match,
             "memes_placed": memes_placed,
             "stickers_placed": stickers_placed,
             "unique_brands": unique_brands,
@@ -251,6 +295,8 @@ def parse_caption_options(caption: str) -> Dict[str, object]:
     low = (caption or "").lower().strip()
     opts: Dict[str, object] = {
         "layout": "auto",
+        "style": "classic",
+        "color_match": False,
         "skate_ratio": 0.56,
         "density": "insane",
         "grade": "digicam",
@@ -258,6 +304,14 @@ def parse_caption_options(caption: str) -> Dict[str, object]:
     }
     if not low:
         return opts
+
+    if any(k in low for k in ("cute", "кьют", "милый", "мило", "розов", "pink", "coquette")):
+        opts["style"] = "cute"
+    elif any(k in low for k in ("без мемов", "no memes", "nomemes", "только стикеры", "only stickers", "stickers")):
+        opts["style"] = "stickers"
+
+    if any(k in low for k in ("в цвет", "цвет", "color", "match", "гамма", "палитр")):
+        opts["color_match"] = True
 
     for lay in ("arch", "columns", "street", "auto"):
         if lay in low:
@@ -298,8 +352,14 @@ def parse_caption_options(caption: str) -> Dict[str, object]:
 
 def build_keyboard(sess: PhotoSession) -> Dict[str, object]:
     pid = sess.photo_id
+    color_label = "✅ 🎨 В цвет фото" if sess.color_match else "🎨 В цвет фото"
     next_skate_label = "⚖️ Скейт 55%" if sess.skate_ratio >= 0.70 else "🛹 Скейт 78%"
     next_grade_label = "🎨 Ориг. цвета" if sess.grade != "none" else "📷 Digicam"
+
+    row4 = [{"text": next_grade_label, "callback_data": f"grade:{pid}"}]
+    if sess.style != "cute":
+        row4.insert(0, {"text": next_skate_label, "callback_data": f"skate:{pid}"})
+
     return {
         "inline_keyboard": [
             [
@@ -307,23 +367,34 @@ def build_keyboard(sess: PhotoSession) -> Dict[str, object]:
                 {"text": "📎 PNG без сжатия", "callback_data": f"png:{pid}"},
             ],
             [
+                {"text": ("✅ " if sess.style == "classic" else "") + "🛹 Мемы", "callback_data": f"sty:classic:{pid}"},
+                {"text": ("✅ " if sess.style == "stickers" else "") + "✨ Без мемов", "callback_data": f"sty:stickers:{pid}"},
+                {"text": ("✅ " if sess.style == "cute" else "") + "🎀 Cute", "callback_data": f"sty:cute:{pid}"},
+            ],
+            [
+                {"text": color_label, "callback_data": f"color:{pid}"},
                 {"text": ("✅ " if sess.layout == "arch" else "") + "arch", "callback_data": f"lay:arch:{pid}"},
                 {"text": ("✅ " if sess.layout == "columns" else "") + "columns", "callback_data": f"lay:columns:{pid}"},
                 {"text": ("✅ " if sess.layout == "street" else "") + "street", "callback_data": f"lay:street:{pid}"},
             ],
-            [
-                {"text": next_skate_label, "callback_data": f"skate:{pid}"},
-                {"text": next_grade_label, "callback_data": f"grade:{pid}"},
-            ],
+            row4,
         ]
     }
 
 
 def format_caption(stats: Dict[str, object]) -> str:
+    style_names = {
+        "classic": "🛹 Мемы+Стикеры",
+        "stickers": "✨ Только стикеры",
+        "cute": "🎀 Cute",
+    }
+    s_label = style_names.get(str(stats["style"]), str(stats["style"]))
+    cm_tag = " · 🎨 В цвет фото" if stats.get("color_match") else ""
+    memes_part = f" · {stats['memes_placed']} мемов" if int(stats["memes_placed"]) > 0 else " · без мемов"
     return (
-        f"✨ {stats['layout']} · {stats['stickers_placed']} стикеров "
-        f"({stats['unique_brands']} брендов/тем) · {stats['memes_placed']} мемов · "
-        f"скейт {stats['skate_pct']}% · {stats['grade']}"
+        f"{s_label}{cm_tag}\n"
+        f"{stats['layout']} · {stats['stickers_placed']} стикеров "
+        f"({stats['unique_brands']} брендов/тем){memes_part} · {stats['grade']}"
     )
 
 
@@ -339,7 +410,6 @@ class TelegramBot:
         self._refreshing = False
         self._seen_lock = threading.Lock()
         self._seen_updates: "OrderedDict[int, None]" = OrderedDict()
-        # Single worker thread guarantees low peak RAM (<220 MB) even if 2 photos arrive together
         self.worker = ThreadPoolExecutor(max_workers=1)
 
     def api(self, method: str, data: Optional[dict] = None, files: Optional[dict] = None, timeout: int = 45) -> dict:
@@ -423,31 +493,37 @@ class TelegramBot:
     def handle_command(self, chat_id: int, msg_id: int, text: str) -> None:
         cmd = text.split()[0].lower()
         if cmd in ("/start", "/help"):
-            m, s, y = len(self.engine.memes), len(self.engine.skate_stickers), len(self.engine.y2k_stickers)
+            m = len(self.engine.memes)
+            s = len(self.engine.skate_stickers)
+            y = len(self.engine.y2k_stickers)
+            c = len(self.engine.cute_stickers)
             self.send_text(
                 chat_id,
-                "<b>🛹 Pinterest Skate Collage Bot (24/7 Cloud)</b>\n\n"
-                "Кидай сюда любое фото с айфона (обычным фото или файлом без сжатия) — через пару секунд пришлю эдит.\n\n"
-                "<b>Опции в подписи к фото (необязательно):</b>\n"
-                "• <code>arch</code> / <code>columns</code> / <code>street</code> — режим раскладки\n"
-                "• <code>raw</code> — родные цвета без digicam-фильтра\n"
-                "• <code>flash</code> — вспышка 2007\n"
-                "• <code>skate 80</code> или <code>больше скейта</code> — доля скейт-стикеров\n\n"
-                f"<b>База:</b> {m} англ. мемов · {s} скейт-стикеров · {y} эмо/Y2K стикеров\n"
+                "<b>🛹 Pinterest Collage Bot (24/7 Cloud)</b>\n\n"
+                "Скидывай любое фото с айфона — переключить стиль можно одной кнопкой прямо под результатом:\n"
+                "• <b>🛹 Мемы</b> — английские мемы + скейт + эмо/Y2K стикеры\n"
+                "• <b>✨ Без мемов</b> — плотная забивка только стикерами\n"
+                "• <b>🎀 Cute</b> — женственные розовые/пастельные/coquette стикеры без мемов\n"
+                "• <b>🎨 В цвет фото</b> — подбор стикеров в цветовую гамму самого фото\n\n"
+                "<b>Быстрые подписи к фото (необязательно):</b>\n"
+                "<code>cute</code> · <code>без мемов</code> · <code>в цвет</code> · <code>arch</code> / <code>columns</code> / <code>street</code> · <code>raw</code> · <code>skate 80</code>\n\n"
+                f"<b>База:</b> {m} мемов · {s} скейт · {y} эмо/Y2K · {c} cute ({m+s+y+c} всего)\n"
                 "Команды: /stats · /refresh",
                 reply_to=msg_id,
             )
         elif cmd == "/stats":
-            m, s, y = len(self.engine.memes), len(self.engine.skate_stickers), len(self.engine.y2k_stickers)
-            skate_brands = len({it.brand for it in self.engine.skate_stickers})
-            y2k_themes = len({it.brand for it in self.engine.y2k_stickers})
+            m = len(self.engine.memes)
+            s = len(self.engine.skate_stickers)
+            y = len(self.engine.y2k_stickers)
+            c = len(self.engine.cute_stickers)
             self.send_text(
                 chat_id,
                 f"📊 <b>База стикеров (24/7 Cloud):</b>\n"
                 f"• Английские мемы: <b>{m}</b>\n"
-                f"• Скейт-стикеры: <b>{s}</b> ({skate_brands} брендов)\n"
-                f"• Эмо / Y2K стикеры: <b>{y}</b> ({y2k_themes} подтем)\n"
-                f"• Всего ассетов: <b>{m + s + y}</b>",
+                f"• Скейт-стикеры: <b>{s}</b> ({len({it.brand for it in self.engine.skate_stickers})} брендов/цветов)\n"
+                f"• Эмо / Y2K: <b>{y}</b> ({len({it.brand for it in self.engine.y2k_stickers})} тем)\n"
+                f"• 🎀 Cute / Pink / Coquette: <b>{c}</b> ({len({it.brand for it in self.engine.cute_stickers})} тем)\n"
+                f"• Всего ассетов: <b>{m + s + y + c}</b>",
                 reply_to=msg_id,
             )
         elif cmd == "/refresh":
@@ -455,7 +531,7 @@ class TelegramBot:
                 self.send_text(chat_id, "⏳ Уже идёт обновление базы из Pinterest...", reply_to=msg_id)
                 return
             self._refreshing = True
-            self.send_text(chat_id, "🔄 Подтягиваю свежие английские мемы и стикеры из Pinterest...", reply_to=msg_id)
+            self.send_text(chat_id, "🔄 Подтягиваю свежие стикеры и мемы из Pinterest...", reply_to=msg_id)
             threading.Thread(target=self._run_refresh_bg, args=(chat_id,), daemon=True).start()
 
     def _run_refresh_bg(self, chat_id: int) -> None:
@@ -466,19 +542,20 @@ class TelegramBot:
                     str(SCRIPTS_DIR / "fetch_pinterest.py"),
                     "--cache-dir", str(CACHE_DIR),
                     "--memes-count", "8",
-                    "--skate-count", "15",
-                    "--y2k-count", "15",
+                    "--skate-count", "12",
+                    "--y2k-count", "12",
+                    "--cute-count", "12",
                     "--max-per-tag", "6",
                 ],
                 capture_output=True,
                 text=True,
                 timeout=240,
             )
-            m, s, y = self.engine.reload_pools()
+            m, s, y, c = self.engine.reload_pools()
             if proc.returncode == 0:
-                self.send_text(chat_id, f"✅ База обновлена!\nМемы: {m} · Скейт: {s} · Эмо/Y2K: {y}")
+                self.send_text(chat_id, f"✅ База обновлена!\nМемы: {m} · Скейт: {s} · Эмо/Y2K: {y} · Cute: {c}")
             else:
-                self.send_text(chat_id, f"⚠️ Обновление завершилось с кодом {proc.returncode}.\nБаза: {m}/{s}/{y}")
+                self.send_text(chat_id, f"⚠️ Код {proc.returncode}. База: {m}/{s}/{y}/{c}")
         except Exception as e:
             self.send_text(chat_id, f"❌ Ошибка обновления: {e}")
         finally:
@@ -495,6 +572,8 @@ class TelegramBot:
                 photo_id=pid,
                 raw_bytes=raw_bytes,
                 layout=str(opts["layout"]),
+                style=str(opts["style"]),
+                color_match=bool(opts["color_match"]),
                 skate_ratio=float(opts["skate_ratio"]),
                 density=str(opts["density"]),
                 grade=str(opts["grade"]),
@@ -541,13 +620,21 @@ class TelegramBot:
             self.api(
                 "sendDocument",
                 data={"chat_id": chat_id, "reply_to_message_id": msg_id, "caption": "📎 PNG без сжатия"},
-                files={"document": (f"skate_collage_{sess.seed}.png", png_bytes, "image/png")},
+                files={"document": (f"collage_{sess.style}_{sess.seed}.png", png_bytes, "image/png")},
             )
             return
 
         if action == "reroll":
             sess.seed = random.randint(1, 999_999)
-            toast = "🔄 Перемешиваю стикеры и мемы..."
+            toast = "🔄 Перемешиваю стикеры..."
+        elif action == "sty" and len(parts) == 3:
+            sess.style = parts[1]
+            sess.seed = random.randint(1, 999_999)
+            toast = {"classic": "🛹 Мемы + Стикеры", "stickers": "✨ Только стикеры (без мемов)", "cute": "🎀 Cute-стиль (без мемов)"}.get(sess.style, sess.style)
+        elif action == "color":
+            sess.color_match = not sess.color_match
+            sess.seed = random.randint(1, 999_999)
+            toast = "🎨 Подбор в цвет фото: ВКЛ" if sess.color_match else "🎨 Подбор в цвет фото: ВЫКЛ"
         elif action == "lay" and len(parts) == 3:
             sess.layout = parts[1]
             sess.seed = random.randint(1, 999_999)

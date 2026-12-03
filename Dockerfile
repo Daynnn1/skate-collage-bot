@@ -20,10 +20,11 @@ RUN mkdir -p /app/resources/models/models/u2netp /app/resources/cache \
     && curl -fSL "https://github.com/danielgatis/rembg/releases/download/v0.0.0/u2netp.onnx" \
        -o /app/resources/models/models/u2netp/u2netp.onnx
 
-COPY assets_skate.tar.gz assets_memes_y2k.tar.gz /tmp/
+COPY assets_skate.tar.gz assets_memes_y2k.tar.gz assets_cute.tar.gz /tmp/
 RUN tar -xzf /tmp/assets_skate.tar.gz -C /app/resources/cache \
     && tar -xzf /tmp/assets_memes_y2k.tar.gz -C /app/resources/cache \
-    && rm -f /tmp/assets_skate.tar.gz /tmp/assets_memes_y2k.tar.gz
+    && tar -xzf /tmp/assets_cute.tar.gz -C /app/resources/cache \
+    && rm -f /tmp/assets_skate.tar.gz /tmp/assets_memes_y2k.tar.gz /tmp/assets_cute.tar.gz
 
 COPY app.py make_collage.py sticker_cutout.py fetch_pinterest.py /app/
 
