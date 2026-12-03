@@ -1,0 +1,13 @@
+services:
+  - type: web
+    name: skate-collage-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: TG_BOT_TOKEN
+        sync: false
+      - key: ALLOWED_USER_IDS
+        value: ""
+      - key: LOW_RAM
+        value: "1"
